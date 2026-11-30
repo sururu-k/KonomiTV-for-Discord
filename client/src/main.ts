@@ -138,6 +138,7 @@ let channels: Channel[] = [];
 let current: string | null = null;
 let quality = store.get('quality') ?? '720p';
 let room: RoomState | null = null;
+let roomReceivedAt = 0;
 let ws: WebSocket | null = null;
 let initialChosen = false;
 let remoteOn = store.get('remote') === '1';
@@ -154,6 +155,8 @@ let recordsLoadSeq = 0;
 /** 再生中の録画。value は「ファイルID:配信元」 */
 let currentRec: { record: RecordItem; value: string } | null = null;
 let seeking = false;
+let skipTimer: number | undefined;
+let skipTarget: number | null = null;
 /** 選局・録画の切り替えの通し番号。遅れて終わった古い同期の指示を捨てるのに使う */
 let syncSeq = 0;
 type AudioMode = 'main' | 'sub' | 'both';
@@ -347,6 +350,7 @@ function tickRecComments(): void {
         rc.last = pos;
         return;
     }
+    if (video.paused) return;
     while (rc.next < rc.list.length && rc.list[rc.next][0] <= pos) {
         const [, text, type, size, color] = rc.list[rc.next++];
         const item = makeComment(text, type, size, color);
@@ -603,8 +607,25 @@ function announceRec(playing = !video.paused, pos = recPlayer.position): void {
     ws.send(JSON.stringify({ type: 'rec', recordedId: currentRec.record.id, pos, playing }));
 }
 
+/** 受信した部屋の録画状態から、経過時間を含めた現在の再生位置を計算する */
+function currentRoomRec(): RecState | null {
+    if (!room?.rec) return null;
+    const elapsed = room.rec.playing ? Math.max(0, (Date.now() - roomReceivedAt) / 1000) : 0;
+    return { ...room.rec, pos: room.rec.pos + elapsed };
+}
+
+function clearPendingSkip(): void {
+    if (skipTimer !== undefined) {
+        window.clearTimeout(skipTimer);
+        skipTimer = undefined;
+    }
+    skipTarget = null;
+}
+
 function playRecorded(record: RecordItem, value: string, position: number, playing: boolean, announce: boolean): void {
     syncSeq++;
+    clearPendingSkip();
+    seeking = false;
     mode = 'rec';
     player.stop();
     data.stop();
@@ -637,6 +658,8 @@ function playRecorded(record: RecordItem, value: string, position: number, playi
 
 /** 録画をやめて放送中の表示に戻す (映像の読み込みは呼び出し側で行う) */
 function leaveRecorded(): void {
+    clearPendingSkip();
+    seeking = false;
     recPlayer.stop();
     currentRec = null;
     recComments = null;
@@ -710,13 +733,16 @@ function setupRecorded(): void {
         renderProgress();
     };
     seekInput.addEventListener('pointerdown', () => {
+        clearPendingSkip();
         seeking = true;
     });
     seekInput.addEventListener('input', () => {
+        clearPendingSkip();
         seeking = true;
         renderProgress();
     });
     seekInput.addEventListener('change', () => {
+        clearPendingSkip();
         const wasPlaying = !video.paused;
         seeking = false;
         recPlayer.seek(Number(seekInput.value));
@@ -727,11 +753,45 @@ function setupRecorded(): void {
     seekInput.addEventListener('blur', endSeekingIfIdle);
     // 同じ位置をクリックしただけだと change が発火しないので、次ティックで seeking を戻す
     window.addEventListener('pointerup', () => {
-        if (seeking) window.setTimeout(endSeekingIfIdle, 0);
+        if (seeking && skipTimer === undefined) window.setTimeout(endSeekingIfIdle, 0);
     });
     sourceSelect.addEventListener('change', () => {
-        if (currentRec) playRecorded(currentRec.record, sourceSelect.value, recPlayer.position, !video.paused, true);
+        // 配信形式は各自で選ぶので、他の人には通知しない
+        if (currentRec) playRecorded(currentRec.record, sourceSelect.value, recPlayer.position, !video.paused, false);
     });
+
+    const skipBy = (delta: number) => {
+        if (mode !== 'rec' || !currentRec) return;
+        const total = recPlayer.duration;
+        const base = skipTarget ?? (seeking ? Number(seekInput.value) : recPlayer.position);
+        const max = total > 1 ? total - 1 : Math.max(0, total);
+        const target = Math.max(0, max > 0 ? Math.min(base + delta, max) : base + delta);
+        skipTarget = target;
+        const isFile = currentRec.value.endsWith(':file');
+        seekInput.value = String(Math.floor(target));
+        if (isFile) {
+            seeking = false;
+            recPlayer.seek(target);
+            renderProgress();
+        } else {
+            seeking = true;
+            renderProgress();
+        }
+        window.clearTimeout(skipTimer);
+        skipTimer = window.setTimeout(() => {
+            const finalTarget = skipTarget;
+            skipTimer = undefined;
+            skipTarget = null;
+            if (finalTarget === null || mode !== 'rec' || !currentRec) return;
+            const playing = !video.paused;
+            if (!isFile) {
+                seeking = false;
+                recPlayer.seek(finalTarget);
+                renderProgress();
+            }
+            announceRec(playing, recPlayer.position);
+        }, 300);
+    };
 
     for (const type of ['timeupdate', 'seeked', 'play', 'pause', 'durationchange'] as const) {
         video.addEventListener(type, renderProgress);
@@ -739,15 +799,27 @@ function setupRecorded(): void {
     video.addEventListener('waiting', () => {
         if (mode === 'rec') setStatus('読み込んでいます…');
     });
-    // 一時停止のまま読み込んだときは playing が来ないので、再生できる状態になった時点で表示を消す
-    video.addEventListener('canplay', () => {
-        if (mode === 'rec') setStatus(null);
-    });
+    // 一時停止のまま読み込んだときは playing が来ないため canplay でも消し、
+    // バッファ済み位置へのシークでは canplay が再発火しないことがあるため playing / seeked でも消す
+    for (const type of ['canplay', 'playing', 'seeked'] as const) {
+        video.addEventListener(type, () => {
+            if (mode === 'rec') setStatus(null);
+        });
+    }
     video.addEventListener('error', () => {
         if (mode === 'rec' && recPlayer.active) setStatus('この録画を再生できませんでした。配信形式を変えてみてください', false);
     });
     window.addEventListener('keydown', e => {
-        if (mode !== 'rec' || e.key !== ' ' || (e.target as HTMLElement).closest('input, select, button, [role="button"]')) return;
+        if (mode !== 'rec' || e.ctrlKey || e.metaKey || e.altKey) return;
+        const target = e.target as HTMLElement;
+        if (target.closest('input:not([type="range"]), select, textarea')) return;
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+            e.preventDefault();
+            const step = e.shiftKey ? 30 : 10;
+            skipBy(e.key === 'ArrowRight' ? step : -step);
+            return;
+        }
+        if (e.key !== ' ' || target.closest('button, [role="button"]')) return;
         e.preventDefault();
         playBtn.click();
     });
@@ -914,9 +986,10 @@ function selectChannel(id: string, announce: boolean): void {
 function chooseInitialChannel(): void {
     if (initialChosen || channels.length === 0) return;
     initialChosen = true;
-    if (room?.rec) {
+    const rec = currentRoomRec();
+    if (rec) {
         // みんなが録画を見ていればそれに合わせる。合わせられなければ、みんなの状態は変えずに自分だけ放送を見る
-        void applyRemoteRec(room.rec, null).then(result => {
+        void applyRemoteRec(rec, null).then(result => {
             if (result === 'failed') chooseLiveChannel(false);
         });
         return;
@@ -938,6 +1011,7 @@ function chooseLiveChannel(announce: boolean): void {
 function onRoomState(next: RoomState): void {
     const previous = room;
     room = next;
+    roomReceivedAt = Date.now();
     renderMembers();
     if (!initialChosen) {
         chooseInitialChannel();
@@ -1034,9 +1108,17 @@ function setupControls(qualities: string[]): void {
     syncInput.addEventListener('change', () => {
         store.set('sync', syncInput.checked ? '1' : '0');
         if (!syncInput.checked || !room) return;
-        if (room.rec) void applyRemoteRec(room.rec, null);
+        const rec = currentRoomRec();
+        if (rec) void applyRemoteRec(rec, null);
         else if (room.channel && (room.channel !== current || mode !== 'live')) selectChannel(room.channel, false);
     });
+
+    // マウスで操作バーやリモコンのボタンを押したあとにフォーカスが残ると、Space / Enter キーが誤爆するのを防ぐ
+    for (const box of [$('controls'), remoteBox]) {
+        box.addEventListener('click', e => {
+            if (e.detail > 0) (e.target as HTMLElement).closest('button')?.blur();
+        });
+    }
 
     toggleListBtn.addEventListener('click', () => {
         if (window.matchMedia('(max-width: 760px)').matches) sidebar.classList.toggle('is-open');
@@ -1103,7 +1185,10 @@ function setupControls(qualities: string[]): void {
             if (!video.paused && statusBox.hidden && !seeking) stage.classList.add('is-idle');
         }, 3500);
     };
-    for (const type of ['pointermove', 'pointerdown', 'keydown'] as const) stage.addEventListener(type, wake);
+    for (const type of ['pointermove', 'pointerdown'] as const) stage.addEventListener(type, wake);
+    window.addEventListener('keydown', e => {
+        if (!(e.target as HTMLElement).closest('input:not([type="range"]), select, textarea')) wake();
+    });
     // 再生が始まった時点から数え直す (読み込み中に時間切れになると隠れないままになる)
     video.addEventListener('playing', wake);
     wake();

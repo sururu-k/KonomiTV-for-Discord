@@ -221,6 +221,7 @@ video {
 .volume {
     width: 110px;
     accent-color: var(--accent);
+    cursor: pointer;
 }
 
 .sync {
@@ -685,6 +686,8 @@ video {
 
 .remote.is-disabled .rk {
     opacity: 0.45;
+    pointer-events: none;
+    cursor: not-allowed;
 }
 
 /* ---------- 狭い画面 (モバイルやピクチャーインピクチャー) ---------- */

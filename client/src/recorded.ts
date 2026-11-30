@@ -38,6 +38,9 @@ export class RecordedPlayer {
                 if (this.source?.kind === 'transcode') this.pendingSeek = null;
             });
         }
+        video.addEventListener('error', () => {
+            if (this.source) this.pendingSeek = null;
+        });
     }
 
     get active(): boolean {

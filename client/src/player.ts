@@ -30,6 +30,7 @@ export class LivePlayer {
         mpegts.LoggingControl.enableInfo = false;
 
         video.addEventListener('playing', () => {
+            if (!this.url) return;
             this.retryCount = 0;
             this.onState('playing');
         });

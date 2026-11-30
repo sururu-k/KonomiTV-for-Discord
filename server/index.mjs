@@ -404,7 +404,8 @@ async function findKonomiVideo(filename) {
             const list = d.recorded_programs ?? [];
             for (const v of list) {
                 const file = v.recorded_video?.file_path;
-                if (typeof file === 'string') ids.set(file.slice(file.lastIndexOf('/') + 1), v.id);
+                const name = typeof file === 'string' ? file.split(/[/\\]/).pop() : '';
+                if (name) ids.set(name, v.id);
             }
             if (list.length === 0 || ids.size >= d.total) break;
         }
